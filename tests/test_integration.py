@@ -132,3 +132,16 @@ async def test_retry_takes_over_lock(mw, real_redis, make_message, make_result):
 
     await mw.post_execute(retry, make_result())
     assert not await real_redis.exists(key)
+
+
+@pytest.mark.integration
+async def test_expired_lock_is_taken_back(mw, real_redis, make_message, make_result):
+    msg = make_message()
+    await mw.pre_send(msg)
+    key = mw._build_deduplication_key(msg)
+    await real_redis.delete(key)
+
+    await mw.pre_execute(msg)
+    assert await real_redis.get(key) == msg.task_id.encode()
+    await mw.post_execute(msg, make_result())
+    assert not await real_redis.exists(key)

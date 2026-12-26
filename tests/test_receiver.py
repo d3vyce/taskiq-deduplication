@@ -2,13 +2,16 @@
 
 import asyncio
 import datetime
+from typing import Annotated
 
 import pytest
 from taskiq import (
     BrokerMessage,
+    Context,
     InMemoryBroker,
     SimpleRetryMiddleware,
     SmartRetryMiddleware,
+    TaskiqDepends,
     TaskiqMiddleware,
 )
 
@@ -161,3 +164,69 @@ class TestOrphanedHeartbeat:
         assert first.done()
         assert not middleware._heartbeats[message.task_id].done()
         await middleware.shutdown()
+
+
+class TestRefreshOnStart:
+    @pytest.mark.parametrize("heartbeat", [True, False])
+    async def test_full_ttl_restored_when_execution_starts(
+        self, broker, middleware, fake_redis, heartbeat
+    ):
+        middleware.heartbeat = heartbeat
+        broker.add_middlewares(middleware)
+        ttls = []
+
+        @broker.task(task_name="t")
+        async def t() -> None:
+            (key,) = await fake_redis.keys("*")
+            ttls.append(await fake_redis.ttl(key))
+
+        await t.kiq()
+        (key,) = await fake_redis.keys("*")
+        await fake_redis.expire(key, 5)  # most of the TTL was spent in the queue
+        await broker.run_next()
+        assert ttls[0] > middleware.default_ttl - 5
+
+    async def test_lock_expired_in_queue_is_taken_back(
+        self, middleware, fake_redis, make_message
+    ):
+        message = make_message()
+        await middleware.pre_send(message)
+        await fake_redis.flushall()
+        await middleware.pre_execute(message)
+        assert middleware._heartbeats
+        with pytest.raises(DuplicateTaskError):
+            await middleware.pre_send(make_message(task_id="other"))
+        await middleware.shutdown()
+
+    async def test_lock_lost_to_another_task_is_left_alone(
+        self, middleware, fake_redis, make_message, caplog
+    ):
+        message = make_message()
+        await middleware.pre_send(message)
+        await fake_redis.flushall()
+        await middleware.pre_send(make_message(task_id="other"))
+        await middleware.pre_execute(message)
+        assert not middleware._heartbeats
+        assert "to another task before starting" in caplog.text
+        (key,) = await fake_redis.keys("*")
+        assert await fake_redis.get(key) == b"other"
+
+    async def test_requeued_task_is_protected_while_running(
+        self, broker, middleware, fake_redis
+    ):
+        broker.add_middlewares(middleware)
+        rejected = []
+
+        @broker.task(task_name="t")
+        async def t(context: Annotated[Context, TaskiqDepends()]) -> None:
+            if "X-Taskiq-requeue" not in context.message.labels:
+                await context.requeue()
+            with pytest.raises(DuplicateTaskError):
+                await t.kiq()
+            rejected.append(True)
+
+        await t.kiq()
+        await broker.run_next()
+        await broker.run_next()
+        assert rejected == [True]
+        assert await fake_redis.keys("*") == []

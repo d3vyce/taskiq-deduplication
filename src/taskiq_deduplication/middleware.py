@@ -392,15 +392,30 @@ class RedisDeduplicationMiddleware(TaskiqMiddleware):
                 del self._heartbeats[owner]
 
     async def pre_execute(self, message: TaskiqMessage) -> TaskiqMessage:
-        if not self.heartbeat:
-            return message
         # The cached key is set by pre_send() only when deduplication is enabled.
         key = self._get_cached_key(message)
         if key is None:
             return message
         ttl = self._get_ttl(message.labels)
-        interval = self._get_heartbeat_interval(ttl)
         owner = self._get_owner(message)
+        try:
+            # The time spent in the queue consumed part of the TTL, or all of it: take
+            # the lock back if it is free.
+            owned = await self._refresh_if_owned(key, owner, ttl, new_owner=owner)
+        except Exception as exc:
+            logger.warning("Failed to refresh lock %s: %s", key, exc)
+            owned = True  # Unknown: let the heartbeat try again.
+        if not owned:
+            logger.warning(
+                "Task %s lost lock %s to another task before starting; it runs "
+                "without deduplication. The lock may have expired in the queue.",
+                message.task_name,
+                key,
+            )
+            return message
+        if not self.heartbeat:
+            return message
+        interval = self._get_heartbeat_interval(ttl)
         # The broker may deliver the same message twice.
         await self._cancel_heartbeat(owner)
         # taskiq runs all the hooks of an execution in a single asyncio task.
