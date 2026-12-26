@@ -1,5 +1,6 @@
 """Tests running tasks through taskiq's own receiver, with other middlewares."""
 
+import asyncio
 import datetime
 
 import pytest
@@ -8,6 +9,7 @@ from taskiq import (
     InMemoryBroker,
     SimpleRetryMiddleware,
     SmartRetryMiddleware,
+    TaskiqMiddleware,
 )
 
 from taskiq_deduplication import DuplicateTaskError
@@ -122,3 +124,40 @@ class TestRetryOwnership:
             await middleware.pre_send(
                 make_message(task_id="other", labels=dict(first.labels))
             )
+
+
+class TestOrphanedHeartbeat:
+    async def test_heartbeat_stops_when_another_middleware_raises(
+        self, broker, middleware, fake_redis
+    ):
+        class Broken(TaskiqMiddleware):
+            async def post_execute(self, message, result) -> None:
+                raise RuntimeError("boom")
+
+        # Hooks run in reverse order: Broken raises before the lock is released.
+        broker.add_middlewares(middleware, Broken())
+
+        @broker.task(task_name="t")
+        async def t() -> None: ...
+
+        await t.kiq()
+        with pytest.raises(RuntimeError, match="boom"):
+            await asyncio.create_task(broker.run_next())
+        (heartbeat,) = middleware._heartbeats.values()
+        await asyncio.wait_for(heartbeat, timeout=1)
+        assert not middleware._heartbeats
+        # The lock is left to expire on its own.
+        (key,) = await fake_redis.keys("*")
+        assert 0 < await fake_redis.ttl(key) <= middleware.default_ttl
+
+    async def test_redelivered_message_replaces_the_heartbeat(
+        self, middleware, make_message
+    ):
+        message = make_message()
+        await middleware.pre_send(message)
+        await middleware.pre_execute(message)
+        first = middleware._heartbeats[message.task_id]
+        await middleware.pre_execute(message)
+        assert first.done()
+        assert not middleware._heartbeats[message.task_id].done()
+        await middleware.shutdown()
