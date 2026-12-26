@@ -46,14 +46,18 @@ The lock is created with a TTL so a crashed worker cannot leak it forever. Witho
 any refresh, a task that runs longer than its TTL would let the lock expire
 **mid-execution**, allowing a duplicate to be dispatched.
 
-To prevent this, the middleware starts a background **heartbeat** in `pre_execute`
-that re-extends the lock TTL while the task runs (atomically, only if the lock is
-still owned by the running task). It is cancelled when the task completes or fails, and
-stops by itself if the execution ends without reaching the middleware, for example
-because another middleware raised: the lock then expires on its TTL.
-This means you do **not** need to size `default_ttl` to your slowest task — the TTL
-only needs to outlive a single heartbeat interval; it acts purely as a safety net
-for worker crashes.
+To prevent this, the middleware re-extends the lock to its full TTL in `pre_execute`,
+then starts a background **heartbeat** that keeps extending it while the task runs
+(atomically, only if the lock is still owned by the running task). It is cancelled when
+the task completes or fails, and stops by itself if the execution ends without reaching
+the middleware, for example because another middleware raised: the lock then expires on
+its TTL.
+
+This means you do **not** need to size `default_ttl` to your slowest task. The TTL does
+need to exceed the **longest time a task can wait in the queue**, since nothing extends
+the lock before a worker picks the task up. If it expires in the queue, identical tasks
+are accepted until the task starts. The task then takes the lock back if it is still
+free; otherwise a warning is logged and it runs without deduplication.
 
 ```python
 RedisDeduplicationMiddleware(
@@ -136,7 +140,7 @@ This covers retries that are sent immediately. With a `schedule_source`,
 `SmartRetryMiddleware` stores the retry as a schedule instead of sending it, so the lock
 is released until the scheduler dispatches it: identical tasks are accepted during that
 delay. Likewise, `Context.requeue()` sends the message without going through the
-middleware, so the requeued run is not protected.
+middleware, so the lock is free until the requeued task starts and takes it back.
 
 ## Handling duplicates
 
