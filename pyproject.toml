@@ -1,6 +1,6 @@
 [project]
 name = "taskiq-deduplication"
-version = "1.2.0"
+version = "1.2.1"
 description = "Redis-backed deduplication middleware for Taskiq"
 readme = "README.md"
 license = "MIT"
