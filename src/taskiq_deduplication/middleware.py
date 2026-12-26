@@ -2,6 +2,7 @@ import asyncio
 import hashlib
 import json
 import logging
+import uuid
 from typing import Any
 
 from pydantic import RedisDsn
@@ -28,6 +29,11 @@ DEDUP_EXPLICIT_KEY_LABEL = "deduplication_key"
 SEND_GRACE_TTL = 10
 
 _CACHED_KEY_LABEL = "__taskiq_dedup_cached_key"
+_OWNER_LABEL = "__taskiq_dedup_owner"
+# A lock is owned by one dispatch, not one task: retries reuse the task_id, and the
+# failed attempt must not release the lock of the retry it has just queued. The first
+# dispatch stores the bare task_id, retries append a unique suffix.
+_RETRY_OWNER_SEPARATOR = "::retry::"
 
 
 class DuplicateTaskError(Exception):
@@ -137,8 +143,8 @@ class RedisDeduplicationMiddleware(TaskiqMiddleware):
         ) from last_error
 
     async def shutdown(self) -> None:
-        for task_id in list(self._heartbeats):
-            await self._cancel_heartbeat(task_id)
+        for owner in list(self._heartbeats):
+            await self._cancel_heartbeat(owner)
         if self._redis is not None:
             await self._redis.aclose()
 
@@ -194,27 +200,29 @@ class RedisDeduplicationMiddleware(TaskiqMiddleware):
             DEDUP_TTL_LABEL,
         )
 
-    async def _release_if_owned(self, key: str, task_id: str) -> None:
+    async def _release_if_owned(self, key: str, owner: str) -> None:
         if self._redis is None:
             raise RuntimeError(
                 "RedisDeduplicationMiddleware.startup() was never called."
             )
         if self._release_script is None:
             self._release_script = self._redis.register_script(RELEASE_LUA_SCRIPT)
-        released = await check_and_delete(self._release_script, key, task_id)
+        released = await check_and_delete(self._release_script, key, owner)
         if released:
             logger.debug("Released lock %s", key)
         else:
-            logger.debug("Skipped release of lock %s: not owned by this task", key)
+            logger.debug("Skipped release of lock %s: not owned by this dispatch", key)
 
-    async def _refresh_if_owned(self, key: str, task_id: str, ttl: int) -> bool:
+    async def _refresh_if_owned(
+        self, key: str, owner: str, ttl: int, new_owner: str | None = None
+    ) -> bool:
         if self._redis is None:
             raise RuntimeError(
                 "RedisDeduplicationMiddleware.startup() was never called."
             )
         if self._refresh_script is None:
             self._refresh_script = self._redis.register_script(REFRESH_LUA_SCRIPT)
-        return await check_and_refresh(self._refresh_script, key, task_id, ttl)
+        return await check_and_refresh(self._refresh_script, key, owner, ttl, new_owner)
 
     @staticmethod
     def _get_cached_key(message: TaskiqMessage) -> str | None:
@@ -224,6 +232,23 @@ class RedisDeduplicationMiddleware(TaskiqMiddleware):
     def _cache_key(message: TaskiqMessage, key: str | None) -> None:
         message.labels[_CACHED_KEY_LABEL] = key
 
+    @staticmethod
+    def _get_owner(message: TaskiqMessage) -> str:
+        return message.labels.get(_OWNER_LABEL, message.task_id)
+
+    @staticmethod
+    def _get_previous_owner(message: TaskiqMessage) -> str | None:
+        """Return the owner of the attempt *message* retries, if it is a retry.
+
+        Retry middlewares copy the labels and the task_id of the failed message.
+        """
+        owner: str | None = message.labels.get(_OWNER_LABEL)
+        if owner is None or owner == message.task_id:
+            return owner
+        # Labels copied to a different task do not make it a retry.
+        is_retry = owner.startswith(message.task_id + _RETRY_OWNER_SEPARATOR)
+        return owner if is_retry else None
+
     async def pre_send(self, message: TaskiqMessage) -> TaskiqMessage:
         if not self._is_enabled(message.labels):
             return message
@@ -232,8 +257,19 @@ class RedisDeduplicationMiddleware(TaskiqMiddleware):
             raise RuntimeError(
                 "RedisDeduplicationMiddleware.startup() was never called."
             )
-        key = self._build_deduplication_key(message)
-        self._cache_key(message, key)
+        previous_owner = self._get_previous_owner(message)
+        owner = message.task_id
+        if previous_owner is None:
+            key = self._build_deduplication_key(message)
+        else:
+            # Keep the original key: the worker converted the arguments to their
+            # annotated types, so they may not produce the same fingerprint anymore.
+            key = self._get_cached_key(message)
+            owner += f"{_RETRY_OWNER_SEPARATOR}{uuid.uuid4().hex}"
+        # Set again once the lock is acquired: nothing downstream should release or
+        # refresh a lock that was not taken.
+        self._cache_key(message, None)
+        message.labels.pop(_OWNER_LABEL, None)
         if key is None:
             logger.warning(
                 "Task %s has non-JSON-serializable kwargs; deduplication skipped."
@@ -242,12 +278,16 @@ class RedisDeduplicationMiddleware(TaskiqMiddleware):
             )
             return message
         ttl = self._get_ttl(message.labels)
+        grace_ttl = min(ttl, SEND_GRACE_TTL)
 
         logger.debug("Acquiring lock %s for task %s", key, message.task_name)
         try:
-            acquired = await self._redis.set(
-                key, message.task_id, ex=min(ttl, SEND_GRACE_TTL), nx=True
-            )
+            if previous_owner is None:
+                acquired = await self._redis.set(key, owner, ex=grace_ttl, nx=True)
+            else:
+                acquired = await self._refresh_if_owned(
+                    key, previous_owner, grace_ttl, new_owner=owner
+                )
             holder_task_id = None if acquired else await self._redis.get(key)
         except Exception as exc:
             if not self.fail_open:
@@ -258,13 +298,13 @@ class RedisDeduplicationMiddleware(TaskiqMiddleware):
                 exc,
                 message.task_name,
             )
-            # No lock was taken: nothing downstream should release or refresh one.
-            self._cache_key(message, None)
             return message
 
         if not acquired:
             if isinstance(holder_task_id, bytes):
                 holder_task_id = holder_task_id.decode()
+            if holder_task_id is not None:
+                holder_task_id = holder_task_id.rsplit(_RETRY_OWNER_SEPARATOR, 1)[0]
             logger.warning(
                 "Duplicate task %s dropped (key=%s, holder_task_id=%s).",
                 message.task_name,
@@ -277,6 +317,8 @@ class RedisDeduplicationMiddleware(TaskiqMiddleware):
                 holder_task_id=holder_task_id,
             )
 
+        self._cache_key(message, key)
+        message.labels[_OWNER_LABEL] = owner
         logger.debug("Lock %s acquired for task %s", key, message.task_name)
         return message
 
@@ -290,7 +332,7 @@ class RedisDeduplicationMiddleware(TaskiqMiddleware):
             return
         try:
             # Returns False when a fast worker already ran and released the lock.
-            extended = await self._refresh_if_owned(key, message.task_id, ttl)
+            extended = await self._refresh_if_owned(key, self._get_owner(message), ttl)
         except Exception as exc:
             # The task is already queued; never fail the send. The lock just keeps
             # its grace TTL.
@@ -309,13 +351,13 @@ class RedisDeduplicationMiddleware(TaskiqMiddleware):
         return max(ttl / 3, 1.0)
 
     async def _heartbeat_loop(
-        self, key: str, task_id: str, ttl: int, interval: float
+        self, key: str, owner: str, ttl: int, interval: float
     ) -> None:
         try:
             while True:
                 await asyncio.sleep(interval)
                 try:
-                    refreshed = await self._refresh_if_owned(key, task_id, ttl)
+                    refreshed = await self._refresh_if_owned(key, owner, ttl)
                 except Exception as exc:
                     logger.warning("Failed to refresh lock %s: %s", key, exc)
                     continue
@@ -323,9 +365,9 @@ class RedisDeduplicationMiddleware(TaskiqMiddleware):
                     logger.debug("Refreshed lock %s (ttl=%ds)", key, ttl)
                 else:
                     logger.warning(
-                        "Lock %s no longer owned by task %s; stopping heartbeat.",
+                        "Lock %s no longer owned by %s; stopping heartbeat.",
                         key,
-                        task_id,
+                        owner,
                     )
                     return
         except asyncio.CancelledError:
@@ -340,13 +382,14 @@ class RedisDeduplicationMiddleware(TaskiqMiddleware):
             return message
         ttl = self._get_ttl(message.labels)
         interval = self._get_heartbeat_interval(ttl)
-        self._heartbeats[message.task_id] = asyncio.create_task(
-            self._heartbeat_loop(key, message.task_id, ttl, interval)
+        owner = self._get_owner(message)
+        self._heartbeats[owner] = asyncio.create_task(
+            self._heartbeat_loop(key, owner, ttl, interval)
         )
         return message
 
-    async def _cancel_heartbeat(self, task_id: str) -> None:
-        task = self._heartbeats.pop(task_id, None)
+    async def _cancel_heartbeat(self, owner: str) -> None:
+        task = self._heartbeats.pop(owner, None)
         if task is None:
             return
         task.cancel()
@@ -356,13 +399,14 @@ class RedisDeduplicationMiddleware(TaskiqMiddleware):
             pass
 
     async def _release_lock(self, message: TaskiqMessage) -> None:
-        await self._cancel_heartbeat(message.task_id)
+        owner = self._get_owner(message)
+        await self._cancel_heartbeat(owner)
         # The cached key is set by pre_send() only when deduplication is enabled.
         key = self._get_cached_key(message)
         if key is None:
             return
         try:
-            await self._release_if_owned(key, message.task_id)
+            await self._release_if_owned(key, owner)
         except Exception as exc:
             # The task already ran: raising here would lose its result in the
             # receiver. The lock expires on its TTL instead.

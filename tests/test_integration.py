@@ -114,3 +114,21 @@ async def test_explicit_key_end_to_end(mw, real_redis, make_message, make_result
 
     await mw.post_execute(msg, make_result())
     assert not await real_redis.exists("taskiq:deduplication:my-lock")
+
+
+@pytest.mark.integration
+async def test_retry_takes_over_lock(mw, real_redis, make_message, make_result):
+    failed = make_message()
+    await mw.pre_send(failed)
+    key = mw._build_deduplication_key(failed)
+
+    # Retry middlewares reuse the task_id and the labels of the failed message.
+    retry = make_message(labels=dict(failed.labels))
+    await mw.pre_send(retry)
+    assert 0 < await real_redis.ttl(key) <= SEND_GRACE_TTL
+
+    await mw.on_error(failed, make_result(is_err=True), RuntimeError("boom"))
+    assert await real_redis.exists(key)
+
+    await mw.post_execute(retry, make_result())
+    assert not await real_redis.exists(key)

@@ -13,8 +13,10 @@ end
 """
 
 REFRESH_LUA_SCRIPT = """
-if redis.call('get', KEYS[1]) == ARGV[1] then
-    return redis.call('expire', KEYS[1], ARGV[2])
+local current = redis.call('get', KEYS[1])
+if current == ARGV[1] or (not current and ARGV[3]) then
+    redis.call('set', KEYS[1], ARGV[3] or ARGV[1], 'EX', ARGV[2])
+    return 1
 else
     return 0
 end
@@ -27,7 +29,7 @@ async def check_and_delete(script: Any, key: str, owner: str) -> bool:
     Args:
         script: Pre-registered Lua script object (from ``Redis.register_script``).
         key: Lock key to delete.
-        owner: Expected value of the key (task_id).
+        owner: Expected value of the key.
 
     Returns:
         True if the key was deleted, False otherwise.
@@ -36,20 +38,25 @@ async def check_and_delete(script: Any, key: str, owner: str) -> bool:
     return bool(released)
 
 
-async def check_and_refresh(script: Any, key: str, owner: str, ttl: int) -> bool:
+async def check_and_refresh(
+    script: Any, key: str, owner: str, ttl: int, new_owner: str | None = None
+) -> bool:
     """Extend *key*'s TTL to *ttl* only if its value equals *owner*.
 
     Args:
         script: Pre-registered Lua script object (from ``Redis.register_script``).
         key: Lock key to refresh.
-        owner: Expected value of the key (task_id).
+        owner: Expected value of the key.
         ttl: New TTL in seconds.
+        new_owner: Value to store instead of *owner*, to hand the lock over. If set,
+            the lock is also acquired when nobody holds it.
 
     Returns:
-        True if the TTL was extended, False if the key is missing or owned by
-        another task.
+        True if the TTL was extended, False if the key is owned by another
+        task, or is missing and *new_owner* is not set.
     """
-    refreshed: int = await script(keys=[key], args=[owner, ttl])
+    args = [owner, ttl] if new_owner is None else [owner, ttl, new_owner]
+    refreshed: int = await script(keys=[key], args=args)
     return bool(refreshed)
 
 
