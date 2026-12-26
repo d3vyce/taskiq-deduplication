@@ -118,6 +118,24 @@ taskiq fires no middleware hook when the send itself fails, so this bounds the
 damage: if the broker is unreachable, the lock of a task that was never queued
 expires within seconds instead of blocking its fingerprint for the full TTL.
 
+## Retries
+
+A retry sent by a taskiq retry middleware (`SimpleRetryMiddleware`,
+`SmartRetryMiddleware`) keeps the task protected. It takes over the lock of the
+attempt that failed, whatever the order in which the two middlewares are registered,
+and the failed attempt cannot release it afterwards.
+
+If the retry middleware is registered *before* the deduplication middleware, the lock
+is free for an instant between the failed attempt and its retry. If an identical task
+is dispatched at that moment it wins the lock, and the retry is rejected as a
+duplicate. Register `RedisDeduplicationMiddleware` first to avoid that gap.
+
+This covers retries that are sent immediately. With a `schedule_source`,
+`SmartRetryMiddleware` stores the retry as a schedule instead of sending it, so the lock
+is released until the scheduler dispatches it: identical tasks are accepted during that
+delay. Likewise, `Context.requeue()` sends the message without going through the
+middleware, so the requeued run is not protected.
+
 ## Handling duplicates
 
 When a duplicate is detected, the middleware logs a warning and raises

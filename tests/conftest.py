@@ -3,6 +3,8 @@ import pytest
 from redis.asyncio import Redis
 from taskiq import TaskiqMessage, TaskiqResult
 
+from taskiq_deduplication import RedisDeduplicationMiddleware
+
 
 @pytest.fixture
 def anyio_backend():
@@ -12,6 +14,13 @@ def anyio_backend():
 @pytest.fixture
 def fake_redis():
     return fakeredis.aioredis.FakeRedis()
+
+
+@pytest.fixture
+def middleware(fake_redis):
+    mw = RedisDeduplicationMiddleware(redis_url="redis://localhost")
+    mw._redis = fake_redis
+    return mw
 
 
 @pytest.fixture
