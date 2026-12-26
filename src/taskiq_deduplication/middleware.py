@@ -78,8 +78,8 @@ class RedisDeduplicationMiddleware(TaskiqMiddleware):
         key_prefix: Prefix for all Redis lock keys.
         heartbeat: Whether to periodically re-extend the lock TTL during task
             execution so long-running tasks keep their lock.
-        heartbeat_interval: Seconds between heartbeat refreshes. When ``None`` it
-            defaults to a third of the task's TTL (with a 1s floor).
+        heartbeat_interval: Seconds between heartbeat refreshes. Defaults to, and is
+            capped at, a third of the task's TTL.
         fail_open: Whether a Redis error while acquiring the lock lets the task
             through instead of aborting the send. Detected duplicates still raise
             ``DuplicateTaskError``.
@@ -97,6 +97,12 @@ class RedisDeduplicationMiddleware(TaskiqMiddleware):
         heartbeat_interval: float | None = None,
         fail_open: bool = False,
     ) -> None:
+        if default_ttl < 1:
+            raise ValueError(f"default_ttl must be at least 1, got {default_ttl}")
+        if heartbeat_interval is not None and heartbeat_interval <= 0:
+            raise ValueError(
+                f"heartbeat_interval must be positive, got {heartbeat_interval}"
+            )
         self.redis_url = redis_url
         self.default_deduplication = default_deduplication
         self.default_ttl = default_ttl
@@ -198,6 +204,7 @@ class RedisDeduplicationMiddleware(TaskiqMiddleware):
             labels.get(DEDUP_TTL_LABEL, self.default_ttl),
             self.default_ttl,
             DEDUP_TTL_LABEL,
+            minimum=1,
         )
 
     async def _release_if_owned(self, key: str, owner: str) -> None:
@@ -346,9 +353,11 @@ class RedisDeduplicationMiddleware(TaskiqMiddleware):
         )
 
     def _get_heartbeat_interval(self, ttl: int) -> float:
-        if self.heartbeat_interval is not None:
-            return self.heartbeat_interval
-        return max(ttl / 3, 1.0)
+        # A longer interval would let a failed refresh or two expire the lock.
+        longest = ttl / 3
+        if self.heartbeat_interval is None:
+            return longest
+        return min(self.heartbeat_interval, longest)
 
     async def _heartbeat_loop(
         self,

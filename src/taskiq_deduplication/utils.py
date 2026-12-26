@@ -98,14 +98,20 @@ def parse_list_label(value: Any, label_name: str = "") -> list[str] | None:
     return None
 
 
-def parse_int_label(value: Any, default: int, label_name: str = "") -> int:
+def parse_int_label(
+    value: Any, default: int, label_name: str = "", minimum: int | None = None
+) -> int:
     try:
-        return int(value)
+        parsed = int(value)
     except (TypeError, ValueError):
+        parsed = None
+    if parsed is None or (minimum is not None and parsed < minimum):
         logger.warning(
-            "Invalid %r value %r (expected int); falling back to default (%d).",
+            "Invalid %r value %r (expected int%s); falling back to default (%d).",
             label_name,
             value,
+            "" if minimum is None else f" >= {minimum}",
             default,
         )
         return default
+    return parsed

@@ -879,6 +879,31 @@ class TestKeyCaching:
             await middleware._release_if_owned("some-key", "some-task")
 
 
+class TestTTLValidation:
+    @pytest.mark.parametrize("ttl", [0, -1])
+    def test_invalid_default_ttl_rejected(self, ttl):
+        with pytest.raises(ValueError, match="default_ttl"):
+            RedisDeduplicationMiddleware("redis://localhost", default_ttl=ttl)
+
+    @pytest.mark.parametrize("interval", [0, -1.0])
+    def test_invalid_heartbeat_interval_rejected(self, interval):
+        with pytest.raises(ValueError, match="heartbeat_interval"):
+            RedisDeduplicationMiddleware(
+                "redis://localhost", heartbeat_interval=interval
+            )
+
+    @pytest.mark.parametrize("ttl", [0, -1, "0"])
+    async def test_invalid_ttl_label_falls_back_to_default(
+        self, middleware, fake_redis, make_message, caplog, ttl
+    ):
+        message = make_message(labels={DEDUP_TTL_LABEL: ttl})
+        await middleware.pre_send(message)
+        await middleware.post_send(message)
+        key = middleware._build_deduplication_key(message)
+        assert await fake_redis.ttl(key) > SEND_GRACE_TTL
+        assert "expected int >= 1" in caplog.text
+
+
 class TestTTLExpiry:
     async def test_lock_expiry_admits_duplicate(
         self, middleware, fake_redis, make_message
@@ -978,7 +1003,12 @@ class TestHeartbeat:
 
     async def test_default_heartbeat_interval_is_third_of_ttl(self, middleware):
         assert middleware._get_heartbeat_interval(300) == 100.0
-        assert middleware._get_heartbeat_interval(1) == 1.0
+        assert middleware._get_heartbeat_interval(1) == pytest.approx(1 / 3)
+
+    async def test_interval_is_capped_at_a_third_of_ttl(self, middleware):
+        middleware.heartbeat_interval = 20
+        assert middleware._get_heartbeat_interval(60) == 20
+        assert middleware._get_heartbeat_interval(30) == 10
 
     async def test_explicit_heartbeat_interval_overrides(self, fake_redis):
         mw = RedisDeduplicationMiddleware(
