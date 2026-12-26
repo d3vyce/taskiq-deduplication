@@ -19,12 +19,12 @@ broker = ListQueueBroker("redis://localhost:6379").with_middlewares(
 |---|---|---|---|
 | `redis_url` | `str \| RedisDsn` | — | Redis connection URL passed to `Redis.from_url`. Accepts a plain string or a pydantic [`RedisDsn`](https://docs.pydantic.dev/latest/api/networks/#pydantic.networks.RedisDsn). |
 | `default_deduplication` | `bool` | `True` | Whether deduplication is enabled for all tasks by default. Set `False` to opt-in per task instead of opting out. |
-| `default_ttl` | `int` | `300` | Default lock TTL in seconds. Overridden per task with the `deduplication_ttl` label. |
+| `default_ttl` | `int` | `300` | Default lock TTL in seconds (at least 1). Overridden per task with the `deduplication_ttl` label. |
 | `key_prefix` | `str` | `"taskiq:deduplication"` | Prefix for all Redis lock keys. |
 | `startup_retries` | `int` | `3` | Number of connection attempts during broker startup. |
 | `startup_retry_delay` | `float` | `1.0` | Base delay in seconds between retries (exponential backoff: delay × 2^n). |
 | `heartbeat` | `bool` | `True` | Whether to periodically re-extend the lock TTL while the task runs (see [Long-running tasks](#long-running-tasks-and-the-heartbeat)). |
-| `heartbeat_interval` | `float \| None` | `None` | Seconds between heartbeat refreshes. When `None`, defaults to a third of the task's TTL (1s floor). |
+| `heartbeat_interval` | `float \| None` | `None` | Seconds between heartbeat refreshes. Defaults to, and is capped at, a third of the task's TTL. |
 | `fail_open` | `bool` | `False` | Whether a Redis error while acquiring the lock lets the task through instead of aborting the send (see [Fail-open](#fail-open)). |
 
 ```python
@@ -232,7 +232,7 @@ await my_task.kicker().with_labels(deduplication_ttl=60).kiq(user_id=42)
 | Label | Type | Description |
 |---|---|---|
 | `deduplication` | `bool` | Set `False` to opt out of deduplication entirely for this task. |
-| `deduplication_ttl` | `int` | Lock TTL in seconds. Overrides the middleware `default_ttl`. |
+| `deduplication_ttl` | `int` | Lock TTL in seconds. Overrides the middleware `default_ttl`. Values below 1 are ignored with a warning. |
 | `deduplication_key` | `str` | Explicit lock key. Skips fingerprint computation entirely. |
 | `deduplication_key_fields` | `list[str]` | Subset of kwargs to include in the fingerprint. Positional arguments are excluded. Ignored if `deduplication_key` is set. |
 
