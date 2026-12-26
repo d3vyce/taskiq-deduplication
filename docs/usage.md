@@ -48,7 +48,9 @@ any refresh, a task that runs longer than its TTL would let the lock expire
 
 To prevent this, the middleware starts a background **heartbeat** in `pre_execute`
 that re-extends the lock TTL while the task runs (atomically, only if the lock is
-still owned by the running task). It is cancelled when the task completes or fails.
+still owned by the running task). It is cancelled when the task completes or fails, and
+stops by itself if the execution ends without reaching the middleware, for example
+because another middleware raised: the lock then expires on its TTL.
 This means you do **not** need to size `default_ttl` to your slowest task — the TTL
 only needs to outlive a single heartbeat interval; it acts purely as a safety net
 for worker crashes.

@@ -351,11 +351,26 @@ class RedisDeduplicationMiddleware(TaskiqMiddleware):
         return max(ttl / 3, 1.0)
 
     async def _heartbeat_loop(
-        self, key: str, owner: str, ttl: int, interval: float
+        self,
+        key: str,
+        owner: str,
+        ttl: int,
+        interval: float,
+        execution: "asyncio.Task[Any]",
     ) -> None:
         try:
             while True:
-                await asyncio.sleep(interval)
+                ended, _ = await asyncio.wait({execution}, timeout=interval)
+                if ended:
+                    # post_execute/on_error never ran, e.g. because another
+                    # middleware raised first. Let the lock expire on its TTL.
+                    logger.warning(
+                        "Execution of %s ended without releasing lock %s; "
+                        "stopping heartbeat.",
+                        owner,
+                        key,
+                    )
+                    return
                 try:
                     refreshed = await self._refresh_if_owned(key, owner, ttl)
                 except Exception as exc:
@@ -372,6 +387,9 @@ class RedisDeduplicationMiddleware(TaskiqMiddleware):
                     return
         except asyncio.CancelledError:
             pass
+        finally:
+            if self._heartbeats.get(owner) is asyncio.current_task():
+                del self._heartbeats[owner]
 
     async def pre_execute(self, message: TaskiqMessage) -> TaskiqMessage:
         if not self.heartbeat:
@@ -383,8 +401,13 @@ class RedisDeduplicationMiddleware(TaskiqMiddleware):
         ttl = self._get_ttl(message.labels)
         interval = self._get_heartbeat_interval(ttl)
         owner = self._get_owner(message)
+        # The broker may deliver the same message twice.
+        await self._cancel_heartbeat(owner)
+        # taskiq runs all the hooks of an execution in a single asyncio task.
+        execution = asyncio.current_task()
+        assert execution is not None  # always set inside a coroutine
         self._heartbeats[owner] = asyncio.create_task(
-            self._heartbeat_loop(key, owner, ttl, interval)
+            self._heartbeat_loop(key, owner, ttl, interval, execution)
         )
         return message
 
